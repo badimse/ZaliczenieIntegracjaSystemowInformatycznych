@@ -320,3 +320,27 @@ async function adminDeleteOpinion(opinionId) {
     });
 }
 
+// Admin - Monitoring DB API
+async function adminGetMonitoringLogs() {
+    return await apiRequest('/monitoring/logs/');
+}
+
+async function adminToggleMonitoringNode(target) {
+    return await apiRequest('/monitoring/toggle/', {
+        method: 'POST',
+        body: JSON.stringify({ target }),
+    });
+}
+
+async function adminGetHealthCheck() {
+    const token = getAuthToken();
+    const response = await fetch(`${API_BASE_URL}/health/`, {
+        headers: {
+            ...(token && { 'Authorization': `Bearer ${token}` }),
+        },
+    });
+    return await response.json();
+}
+
+
+

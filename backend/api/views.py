@@ -27,7 +27,7 @@ from django.core.mail import send_mail
 from django.conf import settings
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from django.db import transaction
+from django.db import transaction, connection, DatabaseError
 from .serializers import (
     RegisterSerializer, UserSerializer, ProduktSerializer, 
     KoszykSerializer, PozycjaKoszykaSerializer, 
@@ -39,40 +39,168 @@ from .models import (
     PozycjaZamowienia, AdresDostawy, Opinia, 
     Platnosc, Zwrot, RozmiarProduktu
 )
+from .resilience import retry_with_backoff, event_buffer
+import os
+import json
+from datetime import datetime
+from django.db import connections
 
 User = get_user_model()
 
 
+class HealthCheckView(APIView):
+    """
+    Endpoint Health Check do monitoringu stanu systemu.
+    
+    Zwraca informacje o:
+    - Statusie połączenia z bazą danych
+    - Statusie replikacji MySQL
+    - Czasie od ostatniego backupu
+    - Opóźnieniu replikacji
+    
+    GET /api/health/
+    """
+    permission_classes = [AllowAny]
+    
+    def get(self, request):
+        from django.db import connections
+
+        result = {
+            'status': 'unknown',
+            'database': {
+                'master': {'connected': False, 'error': None},
+                'slave': {'connected': False, 'error': None}
+            },
+            'replication': {
+                'status': 'unknown',
+                'lag_seconds': None,
+                'error': None
+            },
+            'backup': {
+                'last_backup': None,
+                'next_scheduled': '02:00 UTC'
+            },
+            'buffer': event_buffer.get_stats(),  # <--- TUTAJ DOPISZ TĘ LINIĘ
+            'timestamp': datetime.now().isoformat() + 'Z'
+        }
+        
+        # Sprawdź połączenie z masterem
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+            result['database']['master']['connected'] = True
+        except DatabaseError as e:
+            result['database']['master']['error'] = str(e)
+        except Exception as e:
+            result['database']['master']['error'] = str(e)
+        
+        # Sprawdź połączenie z slave'em
+        if 'slave' in settings.DATABASES:
+            try:
+                slave_connection = connections['slave']
+                with slave_connection.cursor() as cursor:
+                    cursor.execute("SELECT 1")
+                result['database']['slave']['connected'] = True
+            except DatabaseError as e:
+                result['database']['slave']['error'] = str(e)
+            except Exception as e:
+                result['database']['slave']['error'] = str(e)
+        
+        # Sprawdź status replikacji (tylko jeśli slave jest połączony)
+        if result['database']['slave']['connected']:
+            try:
+                slave_connection = connections['slave']
+                with slave_connection.cursor() as cursor:
+                    cursor.execute("SHOW SLAVE STATUS")
+                    slave_status = cursor.fetchone()
+                    
+                    if slave_status:
+                        columns = [desc[0] for desc in cursor.description]
+                        status_dict = dict(zip(columns, slave_status))
+                        
+                        io_running = status_dict.get('Replica_IO_Running') or status_dict.get('Slave_IO_Running')
+                        sql_running = status_dict.get('Replica_SQL_Running') or status_dict.get('Slave_SQL_Running')
+                        
+                        if io_running == 'Yes' and sql_running == 'Yes':
+                            result['replication']['status'] = 'active'
+                            seconds_behind = status_dict.get('Seconds_Behind_Master')
+                            if seconds_behind is not None:
+                                result['replication']['lag_seconds'] = int(seconds_behind)
+                        else:
+                            result['replication']['status'] = 'inactive'
+                            result['replication']['error'] = f"IO: {io_running}, SQL: {sql_running}"
+                    else:
+                        result['replication']['status'] = 'not_configured'
+            except Exception as e:
+                result['replication']['error'] = str(e)
+        
+        # Sprawdź ostatni backup
+        backup_dir = os.path.join(settings.BASE_DIR, 'backups')
+        try:
+            backup_files = [f for f in os.listdir(backup_dir) if f.startswith('backup_') and f.endswith('.sql.gz')]
+            if backup_files:
+                latest_backup = sorted(backup_files)[-1]
+                backup_path = os.path.join(backup_dir, latest_backup)
+                mtime = os.path.getmtime(backup_path)
+                last_backup_time = datetime.fromtimestamp(mtime).isoformat()
+                result['backup']['last_backup'] = last_backup_time
+            else:
+                result['backup']['last_backup'] = None
+        except Exception as e:
+            result['backup']['error'] = str(e)
+        
+        # Określ ogólny status systemu
+        if result['database']['master']['connected']:
+            if result['database']['slave']['connected'] and result['replication']['status'] == 'active':
+                result['status'] = 'healthy'
+            else:
+                result['status'] = 'degraded'
+        else:
+            result['status'] = 'unhealthy'
+        
+        return Response(result, status=200 if result['status'] == 'healthy' else 503)
+
+@retry_with_backoff(max_retries=3, base_delay=0.5, backoff_factor=2.0)
+def _send_password_reset_email(recipient_email: str, frontend_url: str):
+    """Wysyłka e-maila resetującego hasło chroniona wzorcem Retry Pattern."""
+    send_mail(
+        subject='Resetowanie hasła - NaRejonie',
+        message=f'Kliknij w poniższy link, aby zresetować hasło:\n{frontend_url}',
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        recipient_list=[recipient_email],
+        fail_silently=False,
+    )
+
+
 class PasswordResetRequestView(APIView):
-    """Wysyła link do resetowania hasła na podany adres e-mail."""
+    """Wysyła link do resetowania hasła na podany adres e-mail z obsługą Retry i buforowania."""
     permission_classes = (AllowAny,)
 
     def post(self, request):
         email = request.data.get('email')
         if not email:
             return Response({"detail": "E-mail jest wymagany."}, status=status.HTTP_400_BAD_REQUEST)
-        
+
         user = User.objects.filter(email=email).first()
         if user:
             token = default_token_generator.make_token(user)
             uid = urlsafe_base64_encode(force_bytes(user.pk))
-            
-            # W środowisku produkcyjnym link powinien prowadzić do frontendu
-            # np. frontend_url = f"http://localhost:8080/reset-password.html?uid={uid}&token={token}"
-            # W środowisku produkcyjnym zastąp localhost:5500 przez domenę frontendu (np. 'https://narejonie.com.pl')
-            frontend_url = f"https://narejonie.com.pl/reset-password.html?uid={uid}&token={token}"
-            
-            send_mail(
-                subject='Resetowanie hasła - NaRejonie',
-                message=f'Kliknij w poniższy link, aby zresetować hasło:\n{frontend_url}',
-                from_email=settings.DEFAULT_FROM_EMAIL, # Bezpieczniejsze, bierze prosto z settings
-                recipient_list=[user.email],
-                fail_silently=False,
-)
-            
-        # Zawsze zwracamy 200 OK ze względów bezpieczeństwa (zapobiega to enumeracji użytkowników)
-        return Response({"detail": "Jeśli podany e-mail istnieje w bazie, wysłano na niego link do resetu hasła."}, status=status.HTTP_200_OK)
+            frontend_url = f"{request.scheme}://{request.get_host()}/reset-password.html?uid={uid}&token={token}"
 
+            try:
+                _send_password_reset_email(user.email, frontend_url)
+            except Exception as smtp_err:
+                event_buffer.enqueue(
+                    channel='email_reset',
+                    payload={'email': user.email, 'frontend_url': frontend_url},
+                    reason=str(smtp_err),
+                )
+
+        # Zawsze zwracamy 200 OK (ochrona przed enumeracją użytkowników)
+        return Response(
+            {"detail": "Jeśli podany e-mail istnieje w bazie, wysłano na niego link do resetu hasła."},
+            status=status.HTTP_200_OK,
+        )
 
 class PasswordResetConfirmView(APIView):
     """Ustawia nowe hasło na podstawie poprawnego tokenu."""
@@ -134,13 +262,6 @@ class ProfileView(generics.RetrieveUpdateAPIView):
 
 
 class ProduktViewSet(viewsets.ModelViewSet):
-    """
-    ViewSet dla produktów.
-    - GET: Lista produktów (filtrowanie po kategorii, kolorze, cenie)
-    - POST: Dodawanie produktu (tylko admin)
-    - PUT/PATCH: Edycja produktu (tylko admin)
-    - DELETE: Usuwanie produktu (tylko admin)
-    """
     queryset = Produkt.objects.all()
     serializer_class = ProduktSerializer
     
@@ -151,38 +272,34 @@ class ProduktViewSet(viewsets.ModelViewSet):
     
     def get_queryset(self):
         queryset = Produkt.objects.all()
-        
-        # Filtrowanie po kategorii
+
         kategoria = self.request.query_params.get('kategoria')
         if kategoria:
             queryset = queryset.filter(kategoria__icontains=kategoria)
-        
-        # Filtrowanie po kolorze
+
         kolor = self.request.query_params.get('kolor')
         if kolor:
             queryset = queryset.filter(kolor__icontains=kolor)
-        
-        # Filtrowanie po rozmiarze
+
         rozmiar = self.request.query_params.get('rozmiar')
         if rozmiar:
-            queryset = queryset.filter(rozmiar=rozmiar)
-        
-        # Filtrowanie po cenie (min, max)
+            queryset = queryset.filter(
+                rozmiary__rozmiar=rozmiar,
+                rozmiary__stanMagazynowy__gt=0
+            ).distinct()
+
         cena_min = self.request.query_params.get('cena_min')
         cena_max = self.request.query_params.get('cena_max')
         if cena_min:
             queryset = queryset.filter(cenaBrutto__gte=cena_min)
         if cena_max:
             queryset = queryset.filter(cenaBrutto__lte=cena_max)
-        
-        # Wyszukiwanie po nazwie
+
         search = self.request.query_params.get('search')
         if search:
             queryset = queryset.filter(nazwa__icontains=search)
-        
+
         return queryset
-
-
 class KoszykViewSet(viewsets.ViewSet):
     """
     ViewSet dla koszyka zakupowego.
@@ -418,10 +535,19 @@ class ZamowienieViewSet(viewsets.ModelViewSet):
                     PozycjaZamowienia.objects.create(
                         id_zamowienie=zamowienie,
                         id_produkt=pozycja.id_produkt,
-                        rozmiar=pozycja.rozmiar, # <-- To pole właśnie dodaliśmy do bazy
+                        rozmiar=pozycja.rozmiar,
                         ilosc=pozycja.ilosc,
                         cenaJednostkowa=pozycja.cenaJednostkowa
                     )
+                    
+                    # Odejmij zakupioną ilość z magazynu dla wybranego rozmiaru
+                    wariant = RozmiarProduktu.objects.select_for_update().filter(
+                        id_produkt=pozycja.id_produkt,
+                        rozmiar=pozycja.rozmiar
+                    ).first()
+                    if wariant:
+                        wariant.stanMagazynowy -= pozycja.ilosc
+                        wariant.save()
                     
                     # Przygotowanie danych dla Stripe
                     line_items.append({
@@ -434,47 +560,63 @@ class ZamowienieViewSet(viewsets.ModelViewSet):
                         },
                         'quantity': pozycja.ilosc,
                     })
-                
-                # 4. Czyścimy koszyk (użytkownik przeszedł do płatności)
+
+            # 4. Czyścimy koszyk (użytkownik przeszedł do płatności)
                 pozycje_koszyka.delete()
 
-            # --- INTEGRACJA Z BRAMKĄ STRIPE ---
-            # Definiujemy gdzie Stripe ma odesłać klienta po płatności (sukces lub błąd)
-            domain_url = "https://narejonie.com.pl"
-            
-            checkout_session = stripe.checkout.Session.create(
-                payment_method_types=['card', 'blik', 'p24'], # Włączamy Blika i Przelewy24!
-                line_items=line_items,
-                mode='payment',
-                success_url=domain_url + '/index.html?payment=success', # Możesz dorobić później dedykowaną stronę
-                cancel_url=domain_url + '/index.html?payment=cancelled',
-                client_reference_id=str(zamowienie.id_zamowienie),
-                customer_email=request.user.email, # Opcjonalnie, wstawia maila klienta do formularza płatności
-            )
+            # --- INTEGRACJA Z BRAMKĄ STRIPE (z Retry Pattern i buforowaniem) ---
+            checkout_url = None
+            if getattr(settings, 'STRIPE_SECRET_KEY', None):
+                domain_url = f"{request.scheme}://{request.get_host()}"
+
+                @retry_with_backoff(max_retries=3, base_delay=0.5, backoff_factor=2.0)
+                def _create_stripe_session():
+                    return stripe.checkout.Session.create(
+                        line_items=line_items,
+                        mode='payment',
+                        success_url=domain_url + '/index.html?payment=success',
+                        cancel_url=domain_url + '/index.html?payment=cancelled',
+                        client_reference_id=str(zamowienie.id_zamowienie),
+                        customer_email=request.user.email,
+                    )
+
+                try:
+                    checkout_session = _create_stripe_session()
+                    checkout_url = checkout_session.url
+                except Exception as stripe_err:
+                    event_buffer.enqueue(
+                        channel='stripe_checkout_failed',
+                        payload={
+                            'zamowienie_id': zamowienie.id_zamowienie,
+                            'email': request.user.email,
+                            'kwota': str(zamowienie.kwota),
+                        },
+                        reason=str(stripe_err),
+                    )
+                    print(f"Ostrzeżenie Stripe (zdarzenie zbuforowane): {stripe_err}")
 
         except ValueError as e:
             return Response(
                 {"detail": str(e)}, 
                 status=status.HTTP_409_CONFLICT
             )
-        except stripe.error.StripeError as e:
-            # Gdyby Stripe miał awarię (np. błędny klucz API)
+        except Exception as e:
             return Response(
-                {"detail": f"Błąd bramki płatności: {str(e)}"}, 
+                {"detail": f"Błąd podczas składania zamówienia: {str(e)}"}, 
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
         
         serializer = self.get_serializer(zamowienie)
         
-        # ZWRACAMY NOWY LINK DO PŁATNOŚCI
+        # ZWRACAMY ZAMÓWIENIE I EWENTUALNY LINK DO PŁATNOŚCI
         return Response({
             'zamowienie': serializer.data,
-            'checkout_url': checkout_session.url
+            'checkout_url': checkout_url
         }, status=status.HTTP_201_CREATED)
     
     @action(detail=True, methods=['post'])
     def anuluj(self, request, pk=None):
-        """Anuluj zamówienie (tylko jeśli jest w statusie 'oczekujące')."""
+        """Anuluj zamówienie (tylko jeśli jest w statusie 'oczekujące') i zwróć towar na magazyn."""
         zamowienie = self.get_object()
         
         # Sprawdź czy użytkownik ma prawo anulować
@@ -490,13 +632,22 @@ class ZamowienieViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
-        zamowienie.status = 'anulowane'
-        zamowienie.save()
+        with transaction.atomic():
+            zamowienie.status = 'anulowane'
+            zamowienie.save()
+            
+            # ZWRÓĆ ZAMÓWIONE SZTUKI Z POWROTEM NA STAN MAGAZYNOWY
+            for pozycja in zamowienie.pozycje.all():
+                wariant = RozmiarProduktu.objects.select_for_update().filter(
+                    id_produkt=pozycja.id_produkt,
+                    rozmiar=pozycja.rozmiar
+                ).first()
+                if wariant:
+                    wariant.stanMagazynowy += pozycja.ilosc
+                    wariant.save()
         
         serializer = self.get_serializer(zamowienie)
         return Response(serializer.data)
-
-
 class ZamowienieAdminViewSet(viewsets.ViewSet):
     """
     ViewSet dla administratora do zarządzania zamówieniami.
@@ -758,7 +909,16 @@ from django.views.decorators.csrf import csrf_exempt
 from django.http import HttpResponse
 import os
 import stripe
-from .models import Zamowienie
+from .models import Zamowienie, RozmiarProduktu
+
+@retry_with_backoff(max_retries=3, base_delay=0.2, backoff_factor=2.0, exceptions=(DatabaseError,))
+def _mark_order_paid(zamowienie_id):
+    with transaction.atomic():
+        zamowienie = Zamowienie.objects.get(id_zamowienie=zamowienie_id)
+        if zamowienie.status == 'oczekujące':
+            zamowienie.status = 'w realizacji'
+            zamowienie.save()
+
 
 @csrf_exempt
 def stripe_webhook(request):
@@ -777,60 +937,76 @@ def stripe_webhook(request):
 
         if zamowienie_id:
             try:
-                with transaction.atomic():
-                    zamowienie = Zamowienie.objects.get(id_zamowienie=zamowienie_id)
-                    zamowienie.status = 'w realizacji'
-                    zamowienie.save()
-
-                    # AKTUALIZACJA MAGAZYNU
-                    for pozycja in zamowienie.pozycje.all():
-                        # Szukamy konkretnego rozmiaru dla tego produktu
-                        wariant = RozmiarProduktu.objects.filter(
-                            id_produkt=pozycja.id_produkt, 
-                            rozmiar=pozycja.rozmiar
-                        ).first()
-                        
-                        if wariant:
-                            wariant.stanMagazynowy -= pozycja.ilosc
-                            wariant.save()
-                            print(f"Odjęto {pozycja.ilosc} szt. rozmiaru {pozycja.rozmiar} dla {pozycja.id_produkt.nazwa}")
-            
+                _mark_order_paid(zamowienie_id)
             except Zamowienie.DoesNotExist:
                 pass
             except Exception as e:
-                print(f"Błąd Webhooka: {e}")
+                event_buffer.enqueue(
+                    channel='stripe_webhook_event',
+                    payload={'zamowienie_id': zamowienie_id, 'event_type': event['type']},
+                    reason=str(e),
+                )
+                print(f"Błąd Webhooka (zdarzenie zbuforowane): {e}")
 
     return HttpResponse(status=200)
 
-    # Jeśli płatność zakończyła się pełnym sukcesem
-    if event['type'] == 'checkout.session.completed':
-        session = event['data']['object']
-        zamowienie_id = session.client_reference_id
+class MonitoringView(APIView):
+    """
+    View dla dashboardu monitoringowego.
+    """
+    permission_classes = [IsAdminUser]
+    
+    def get(self, request):
+        return render(request, 'monitoring.html')
 
-        if zamowienie_id:
-            try:
-                # Pobieramy zamówienie
-                zamowienie = Zamowienie.objects.get(id_zamowienie=zamowienie_id)
-                
-                # 1. Zmiana statusu
-                zamowienie.status = 'w realizacji'
-                zamowienie.save()
+from django.shortcuts import render
+from django.contrib.admin.views.decorators import staff_member_required
+from rest_framework.authentication import SessionAuthentication
+from rest_framework_simplejwt.authentication import JWTAuthentication
+from api.routers import ResilienceRouter
 
-                # 2. AKTUALIZACJA MAGAZYNU
-                # Korzystamy z related_name='pozycje', które masz w modelu!
-                for pozycja in zamowienie.pozycje.all():
-                    # Pobieramy konkretny wariant rozmiaru przypisany do tej pozycji
-                    # UWAGA: Upewnij się, że w PozycjaZamowienia masz pole id_rozmiar
-                    wariant = pozycja.id_rozmiar 
-                    
-                    if wariant:
-                        # Odejmujemy ilość z zamówienia od stanu magazynowego
-                        wariant.stanMagazynowy -= pozycja.ilosc
-                        wariant.save()
-                        
-            except Zamowienie.DoesNotExist:
-                print(f"Błąd: Zamówienie {zamowienie_id} nie istnieje.")
-            except Exception as e:
-                print(f"Błąd podczas aktualizacji magazynu: {e}")
 
-    return HttpResponse(status=200)
+@staff_member_required(login_url='/django-admin/login/')
+def database_monitoring_view(request):
+    """
+    Widok panelu monitorowania stanu baz danych i replikacji w czasie rzeczywistym.
+    Dostęp wyłącznie dla administratorów (RBAC).
+    """
+    db_status = ResilienceRouter.get_database_status()
+    return render(request, 'api/monitoring.html', {'db_status': db_status})
+
+
+def custom_admin_view(request):
+    """Niestandardowy widok panelu administratora (admin.html)."""
+    return render(request, 'api/admin.html')
+
+
+class ToggleSimulateView(APIView):
+    authentication_classes = [JWTAuthentication, SessionAuthentication]
+    permission_classes = [IsAdminUser]
+
+    def post(self, request):
+        target = request.data.get('target')
+
+        if target == 'slave':
+            ResilienceRouter.simulate_slave_down = not ResilienceRouter.simulate_slave_down
+        elif target == 'master':
+            ResilienceRouter.simulate_master_down = not ResilienceRouter.simulate_master_down
+
+        return Response({
+            'success': True,
+            'master_down': ResilienceRouter.simulate_master_down,
+            'slave_down': ResilienceRouter.simulate_slave_down
+        })
+
+
+class GetQueryLogsView(APIView):
+    authentication_classes = [JWTAuthentication, SessionAuthentication]
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        return Response({
+            'queries': ResilienceRouter.query_log,
+            'master_down': ResilienceRouter.simulate_master_down,
+            'slave_down': ResilienceRouter.simulate_slave_down
+        })

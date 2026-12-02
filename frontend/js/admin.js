@@ -138,11 +138,17 @@ function setupTabs() {
             btn.classList.add('active');
             document.getElementById(`${tabId}Tab`).classList.add('active');
             
+            // Zatrzymaj odświeżanie monitoringu, jeśli opuszczamy zakładkę
+            if (tabId !== 'monitoring') {
+                stopMonitoringPolling();
+            }
+
             // Załaduj dane dla zakładki
             if (tabId === 'orders') loadOrders();
             if (tabId === 'returns') loadReturns();
             if (tabId === 'users') loadUsers();
             if (tabId === 'opinions') loadOpinions();
+            if (tabId === 'monitoring') startMonitoringPolling();
         });
     });
 }
@@ -826,6 +832,142 @@ async function removeUser(userId) {
         showToast(error.message || 'Nie udało się zmienić statusu', 'error');
     }
 }
+
+// Monitoring DB (Master-Slave)
+let monitoringInterval = null;
+
+function startMonitoringPolling() {
+    loadMonitoringData();
+    if (!monitoringInterval) {
+        monitoringInterval = setInterval(loadMonitoringData, 1000);
+    }
+}
+
+function stopMonitoringPolling() {
+    if (monitoringInterval) {
+        clearInterval(monitoringInterval);
+        monitoringInterval = null;
+    }
+}
+
+async function loadMonitoringData() {
+    try {
+        loadHealthCheck();
+        const data = await adminGetMonitoringLogs();
+        updateMonitoringUI(data.master_down, data.slave_down);
+
+        const tbody = document.getElementById('monitoringLogsBody');
+        if (!tbody) return;
+
+        if (!data.queries || data.queries.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="3" style="text-align: center;">Brak zapytań w buforze. Przejdź do sklepu i wykonaj akcję.</td></tr>';
+            return;
+        }
+
+        tbody.innerHTML = data.queries.map(q => `
+            <tr>
+                <td>${q.time}</td>
+                <td>
+                    <span style="padding: 3px 8px; border-radius: 4px; font-weight: bold; ${
+                        q.type === 'READ'
+                            ? 'background: #e2f0d9; color: #385723;'
+                            : 'background: #fce4d6; color: #c65911;'
+                    }">${q.type}</span>
+                </td>
+                <td><strong>${q.database}</strong></td>
+            </tr>
+        `).join('');
+    } catch (error) {
+        console.error('Błąd ładowania monitoringu:', error);
+    }
+}
+
+async function toggleNodeFailure(target) {
+    try {
+        const data = await adminToggleMonitoringNode(target);
+        updateMonitoringUI(data.master_down, data.slave_down);
+        showToast(`Zmieniono stan węzła ${target.toUpperCase()}`, 'success');
+    } catch (error) {
+        console.error('Błąd przełączania węzła:', error);
+        showToast('Nie udało się przełączyć stanu bazy', 'error');
+    }
+}
+
+function updateMonitoringUI(masterDown, slaveDown) {
+    const mBadge = document.getElementById('masterStatusBadge');
+    const sBadge = document.getElementById('slaveStatusBadge');
+    const mBtn = document.getElementById('toggleMasterBtn');
+    const sBtn = document.getElementById('toggleSlaveBtn');
+
+    if (mBadge && mBtn) {
+        if (masterDown) {
+            mBadge.textContent = 'STATUS: AWARIA (DOWN)';
+            mBadge.style.color = '#dc3545';
+            mBtn.textContent = 'Przywróć Mastera';
+        } else {
+            mBadge.textContent = 'STATUS: AKTYWNY';
+            mBadge.style.color = '#2e7d32';
+            mBtn.textContent = 'Symuluj awarię Mastera';
+        }
+    }
+
+    if (sBadge && sBtn) {
+        if (slaveDown) {
+            sBadge.textContent = 'STATUS: AWARIA (FALLBACK DO MASTER)';
+            sBadge.style.color = '#dc3545';
+            sBtn.textContent = 'Przywróć Slave\'a';
+        } else {
+            sBadge.textContent = 'STATUS: AKTYWNY';
+            sBadge.style.color = '#2e7d32';
+            sBtn.textContent = 'Symuluj awarię Slave\'a';
+        }
+    }
+}
+
+async function loadHealthCheck() {
+    try {
+        const data = await adminGetHealthCheck();
+
+        const statusEl = document.getElementById('hcSystemStatus');
+        const lastBackupEl = document.getElementById('hcLastBackup');
+        const nextBackupEl = document.getElementById('hcNextBackup');
+        const bufferEl = document.getElementById('hcBufferPending');
+
+        if (statusEl) {
+            const isHealthy = data.status === 'healthy';
+            statusEl.textContent = isHealthy ? 'HEALTHY (OK)' : `${(data.status || 'DEGRADED').toUpperCase()}`;
+            statusEl.style.color = isHealthy ? '#2e7d32' : '#e67e22';
+        }
+
+        if (lastBackupEl) {
+            lastBackupEl.textContent = data.backup && data.backup.last_backup
+                ? data.backup.last_backup
+                : 'Brak kopii';
+        }
+
+        if (nextBackupEl) {
+            nextBackupEl.textContent = data.backup && data.backup.next_scheduled
+                ? data.backup.next_scheduled
+                : '-';
+        }
+
+        if (bufferEl) {
+            const pending = data.buffer ? data.buffer.pending_messages : 0;
+            bufferEl.textContent = `${pending} oczekujących`;
+            bufferEl.style.color = pending > 0 ? '#dc3545' : '#2e7d32';
+        }
+    } catch (error) {
+        console.error('Błąd ładowania Health Check:', error);
+        const statusEl = document.getElementById('hcSystemStatus');
+        if (statusEl) {
+            statusEl.textContent = 'BŁĄD POŁĄCZENIA';
+            statusEl.style.color = '#dc3545';
+        }
+    }
+}
+
+window.loadMonitoringData = loadMonitoringData;
+window.toggleNodeFailure = toggleNodeFailure;
 
 // Udostępnij funkcje globalnie
 window.loadUsers = loadUsers;
