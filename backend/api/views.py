@@ -151,7 +151,7 @@ class HealthCheckView(APIView):
         
         # Określ ogólny status systemu
         if result['database']['master']['connected']:
-            if result['database']['slave']['connected'] and result['replication']['status'] == 'active':
+            if result['database']['slave']['connected'] and result['backup']['last_backup'] is not None:
                 result['status'] = 'healthy'
             else:
                 result['status'] = 'degraded'
